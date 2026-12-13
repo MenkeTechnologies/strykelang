@@ -69,8 +69,21 @@ const TY_COMMENT: u32 = 6;
 const TY_OPERATOR: u32 = 7;
 const TY_REGEXP: u32 = 8;
 const TY_MACRO: u32 = 9;
+const TY_NAMESPACE: u32 = 13;
 
+const MOD_DECLARATION: u32 = 1 << 0;
+const MOD_DEFINITION: u32 = 1 << 1;
 const MOD_DEFAULT_LIBRARY: u32 = 1 << 5;
+
+/// What follows a bareword after optional whitespace — drives context-aware
+/// classification so `fn Demo::Path::dijkstra` is not painted like a call to
+/// the `dijkstra` builtin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterWord {
+    ColonColon,
+    Paren,
+    Other,
+}
 /// `semantic_tokens_legend` — see implementation.
 pub fn semantic_tokens_legend() -> SemanticTokensLegend {
     SemanticTokensLegend {
@@ -102,6 +115,8 @@ pub fn compute_semantic_tokens(text: &str) -> SemanticTokens {
     let mut line: u32 = 0;
     let mut col: u32 = 0; // UTF-16 column
     let mut i: usize = 0;
+    // True after `fn` / `sub` / `method` until the declared name is emitted.
+    let mut in_fn_decl_name = false;
 
     let push = |tokens: &mut Vec<SemanticToken>,
                 prev_line: &mut u32,
@@ -733,7 +748,7 @@ pub fn compute_semantic_tokens(text: &str) -> SemanticTokens {
             col += len;
             continue;
         }
-        // Identifier (keyword / builtin / plain)
+        // Identifier (keyword / builtin / plain / decl name)
         if c == '_' || c.is_alphabetic() {
             let start_col = col;
             let start_i = i;
@@ -742,7 +757,17 @@ pub fn compute_semantic_tokens(text: &str) -> SemanticTokens {
             }
             let word: String = chars[start_i..i].iter().collect();
             let len_u16 = word.encode_utf16().count() as u32;
-            let (ty, modifiers) = classify_word(&word);
+            let after = peek_after_word(&chars, i);
+            let (ty, modifiers) = classify_word_ctx(&word, after, in_fn_decl_name);
+            if matches!(word.as_str(), "fn" | "sub" | "method") && ty == TY_KEYWORD {
+                in_fn_decl_name = true;
+            } else if in_fn_decl_name {
+                // Stay in decl-name mode across `Demo::Path::…`; leave once the
+                // final name segment (not followed by `::`) is emitted.
+                if after != AfterWord::ColonColon {
+                    in_fn_decl_name = false;
+                }
+            }
             push(
                 &mut tokens,
                 &mut prev_line,
@@ -862,22 +887,59 @@ fn looks_like_regex_start(chars: &[char], i: usize) -> bool {
     true
 }
 
+/// Peek past whitespace after a bareword to see `::`, `(`, or something else.
+fn peek_after_word(chars: &[char], mut i: usize) -> AfterWord {
+    while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+        i += 1;
+    }
+    if i + 1 < chars.len() && chars[i] == ':' && chars[i + 1] == ':' {
+        return AfterWord::ColonColon;
+    }
+    if i < chars.len() && chars[i] == '(' {
+        return AfterWord::Paren;
+    }
+    AfterWord::Other
+}
+
 /// Classify a bareword into a semantic token type + modifier bitset.
 ///
 /// Reuses the reflection map surfaced by `crate::builtins`:
 ///   * `KEYWORDS` (`is_stryke_keyword`) — language keywords.
 ///   * `all_names_hash_map()` — every callable + alias stryke recognises.
 ///
-/// Anything not in either map is treated as a user identifier (variable).
-fn classify_word(word: &str) -> (u32, u32) {
+/// Context matters: a name in `fn Demo::Path::dijkstra(...)` is a declaration
+/// even when `dijkstra` is also a builtin. Package segments before `::` are
+/// namespaces. A word followed by `(` is a function (builtin → defaultLibrary).
+fn classify_word_ctx(word: &str, after: AfterWord, in_fn_decl_name: bool) -> (u32, u32) {
     use crate::builtins;
     if builtins::is_stryke_keyword(word) {
         return (TY_KEYWORD, 0);
     }
-    if builtin_names().contains(word) {
-        return (TY_FUNCTION, MOD_DEFAULT_LIBRARY);
+    if in_fn_decl_name {
+        return match after {
+            AfterWord::ColonColon => (TY_NAMESPACE, 0),
+            // Declared name — never defaultLibrary, even if it collides with a
+            // builtin like `dijkstra` / `push`.
+            _ => (TY_FUNCTION, MOD_DECLARATION | MOD_DEFINITION),
+        };
     }
-    (TY_VARIABLE, 0)
+    match after {
+        AfterWord::ColonColon => (TY_NAMESPACE, 0),
+        AfterWord::Paren => {
+            if builtin_names().contains(word) {
+                (TY_FUNCTION, MOD_DEFAULT_LIBRARY)
+            } else {
+                (TY_FUNCTION, 0)
+            }
+        }
+        AfterWord::Other => {
+            if builtin_names().contains(word) {
+                (TY_FUNCTION, MOD_DEFAULT_LIBRARY)
+            } else {
+                (TY_VARIABLE, 0)
+            }
+        }
+    }
 }
 
 static BUILTIN_NAMES: std::sync::OnceLock<std::collections::HashSet<String>> =
@@ -3805,6 +3867,103 @@ mod tests {
     fn semantic_tokens_empty_text_yields_no_tokens() {
         let t = compute_semantic_tokens("");
         assert!(t.data.is_empty(), "empty input -> empty token list");
+    }
+
+    /// Decode delta-encoded tokens into absolute (line, col, len, type, mods).
+    fn abs_tokens(t: &SemanticTokens) -> Vec<(u32, u32, u32, u32, u32)> {
+        let mut out = Vec::new();
+        let (mut line, mut col) = (0u32, 0u32);
+        for tok in &t.data {
+            if tok.delta_line == 0 {
+                col += tok.delta_start;
+            } else {
+                line += tok.delta_line;
+                col = tok.delta_start;
+            }
+            out.push((
+                line,
+                col,
+                tok.length,
+                tok.token_type,
+                tok.token_modifiers_bitset,
+            ));
+        }
+        out
+    }
+
+    /// `fn Demo::Path::dijkstra` must not paint `dijkstra` as defaultLibrary
+    /// just because a builtin shares that name; package segments are namespaces.
+    #[test]
+    fn fn_decl_qualified_name_is_function_not_builtin() {
+        let text = "fn Demo::Path::dijkstra($graph, $source) {\n}\n";
+        let abs = abs_tokens(&compute_semantic_tokens(text));
+        // Demo @ col 3, Path after Demo::, dijkstra after Path::
+        let demo = abs
+            .iter()
+            .find(|(l, c, len, _, _)| *l == 0 && *c == 3 && *len == 4)
+            .expect("Demo token");
+        assert_eq!(demo.3, TY_NAMESPACE, "Demo -> namespace: {abs:?}");
+
+        let path = abs
+            .iter()
+            .find(|(l, c, len, _, _)| *l == 0 && *c == 9 && *len == 4)
+            .expect("Path token");
+        assert_eq!(path.3, TY_NAMESPACE, "Path -> namespace: {abs:?}");
+
+        let dijkstra = abs
+            .iter()
+            .find(|(l, c, len, _, _)| *l == 0 && *c == 15 && *len == 8)
+            .expect("dijkstra token");
+        assert_eq!(dijkstra.3, TY_FUNCTION, "dijkstra -> function: {abs:?}");
+        assert_eq!(
+            dijkstra.4 & MOD_DEFAULT_LIBRARY,
+            0,
+            "dijkstra decl must not be defaultLibrary: {abs:?}"
+        );
+        assert_ne!(
+            dijkstra.4 & (MOD_DECLARATION | MOD_DEFINITION),
+            0,
+            "dijkstra decl should carry declaration/definition: {abs:?}"
+        );
+    }
+
+    /// User fn names that are not builtins stay `function` (not `variable`).
+    #[test]
+    fn fn_decl_user_name_is_function_not_variable() {
+        let text = "fn Demo::Path::reconstruct($prev) {\n}\n";
+        let abs = abs_tokens(&compute_semantic_tokens(text));
+        let name = abs
+            .iter()
+            .find(|(l, c, len, _, _)| *l == 0 && *c == 15 && *len == 11)
+            .expect("reconstruct token");
+        assert_eq!(name.3, TY_FUNCTION, "reconstruct -> function: {abs:?}");
+        assert_eq!(
+            name.4 & MOD_DEFAULT_LIBRARY,
+            0,
+            "reconstruct must not be defaultLibrary: {abs:?}"
+        );
+    }
+
+    /// Builtin *calls* still get defaultLibrary; qualified call package stays namespace.
+    #[test]
+    fn builtin_call_keeps_default_library() {
+        let text = "Demo::PQ::push($pq, 1, $x)\n";
+        let abs = abs_tokens(&compute_semantic_tokens(text));
+        let push = abs
+            .iter()
+            .find(|(l, c, len, _, _)| *l == 0 && *c == 10 && *len == 4)
+            .expect("push token");
+        assert_eq!(push.3, TY_FUNCTION, "push call -> function: {abs:?}");
+        assert_ne!(
+            push.4 & MOD_DEFAULT_LIBRARY,
+            0,
+            "push call keeps defaultLibrary: {abs:?}"
+        );
+        let demo = abs
+            .iter()
+            .find(|(l, c, len, _, _)| *l == 0 && *c == 0 && *len == 4)
+            .expect("Demo token");
+        assert_eq!(demo.3, TY_NAMESPACE, "Demo in call -> namespace: {abs:?}");
     }
 
     /// Strings, numbers, and comments are the easiest token kinds to
